@@ -1,16 +1,18 @@
 import numpy as np
+import pytest
 from amhm_product import AMHMProduction
 
 def test_mirror():
     p = AMHMProduction(d=8, C=0.0)
     S = np.array([1, 0, 0, 0, 1, 1, 1, 0], dtype=complex)
-    assert np.allclose(S + p.mirror(S), 0)
+    assert np.allclose(p.mirror(S), -S[::-1])
+    assert np.allclose(p.mirror(p.mirror(S)), S)
     print("[PASS] mirror")
 
 def test_fold():
     p = AMHMProduction(d=16, C=0.0)
     S = np.random.rand(16)
-    assert np.allclose(p.fold(S), 0)
+    assert np.allclose(p.fold(S), -p.fold(S)[::-1])
     print("[PASS] fold")
 
 def test_conserve():
@@ -21,7 +23,7 @@ def test_conserve():
 
 def test_fib_sequence():
     p = AMHMProduction(d=12)
-    expected = np.array([1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144])
+    expected = np.array([0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89])
     assert np.allclose(p._fib, expected)
     print("[PASS] fib_sequence")
 
@@ -167,9 +169,9 @@ def test_diagnostics_batch():
     assert d['purity'].shape == (3,)
     print("[PASS] diagnostics_batch")
 
-def test_save_load(tmp_path=None):
+def test_save_load(tmp_path):
     p = AMHMProduction(d=8, gamma=0.05)
-    path = "/tmp/amhm_test.pkl"
+    path = tmp_path / "model.json"
     p.save(path)
     p2 = AMHMProduction.load(path)
     assert p2._d == 8 and p2._gamma == 0.05
@@ -187,7 +189,7 @@ def test_fib_clock():
     t_peak = p._fib_clock[5]
     val_peak = p.fib_clock(t_peak)
     val_off = p.fib_clock(t_peak + 0.5)
-    assert val_peak > val_off
+    assert val_peak[5] > val_off[5]
     print("[PASS] fib_clock")
 
 def test_expected_energy():
@@ -216,37 +218,93 @@ def test_heff_eigenvalues():
     assert eig.shape == (8,)
     print("[PASS] heff_eigenvalues")
 
-if __name__ == "__main__":
-    test_mirror()
-    test_fold()
-    test_conserve()
-    test_fib_sequence()
-    test_golden_ratio()
-    test_fermison_norm()
-    test_fermison_orthogonal()
-    test_fermison_batch()
-    test_limit_cycle()
-    test_limit_cycle_batch()
-    test_evolve_fast_trace()
-    test_evolve_accurate()
-    test_evolve_batch()
-    test_evolve_multi_gamma()
-    test_purity_pure_state()
-    test_purity_batch()
-    test_entropy_pure()
-    test_fermion_number()
-    test_fermion_number_batch()
-    test_commutator()
-    test_spectral_gap()
-    test_spectral_abscissa()
-    test_diagnostics()
-    test_diagnostics_batch()
-    test_save_load()
-    test_clone()
-    test_fib_clock()
-    test_expected_energy()
-    test_trace_distance_self()
-    test_stabilizer()
-    test_heff_eigenvalues()
-    print("\n[ALL 31 TESTS PASSED]")
+@pytest.mark.parametrize("kwargs", [
+    {"d": 4}, {"d": 5.5}, {"gamma": -1}, {"gamma": float("nan")},
+    {"hbar": 0}, {"tau_0": 0}, {"C": float("inf")},
+])
+def test_invalid_configuration(kwargs):
+    with pytest.raises(ValueError):
+        AMHMProduction(**kwargs)
+
+
+def test_reconfigure_failure_preserves_instance():
+    p = AMHMProduction(d=8)
+    with pytest.raises(ValueError):
+        p.reconfigure(hbar=0)
+    assert p._d == 8 and p._hbar == 1
+
+
+def test_evolution_dissipation_scales_linearly_with_gamma():
+    p = AMHMProduction(d=5, gamma=0.2)
+    state = p.fermison(2)
+    rho = p.state_to_density(state)
+    step = p.evolve_fast(rho, n_steps=1, dt=0.01)
+    assert np.isclose(step[2, 2], 1 - 0.2 * 0.01)
+    assert np.allclose(step, p.evolve_batch([state], n_steps=1, dt=0.01)[0])
+    assert np.allclose(step, p.evolve_multi_gamma([0.2], rho, n_steps=1, dt=0.01)[0])
+    assert np.isclose(p._Heff[2, 2], -0.1j)
+
+
+def test_accurate_evolution_matches_small_euler_steps():
+    p = AMHMProduction(d=5, gamma=0.3)
+    rho = p.state_to_density(p.fermison(2))
+    accurate = p.evolve_accurate(rho, t_end=0.01, n_points=2)[-1]
+    fast = p.evolve_fast(rho, n_steps=100, dt=0.0001)
+    assert np.allclose(accurate, fast, atol=1e-5)
+    assert np.allclose(p.evolve_accurate(rho, t_end=0, n_points=3), [rho] * 3)
+
+
+def test_accurate_solver_failure_is_reported(monkeypatch):
+    from types import SimpleNamespace
+    import amhm_product
+
+    p = AMHMProduction(d=5)
+    rho = p.state_to_density(p.fermison(0))
+    monkeypatch.setattr(amhm_product, "solve_ivp", lambda *args, **kwargs:
+                        SimpleNamespace(success=False, message="solver failed"))
+    with pytest.raises(RuntimeError, match="solver failed"):
+        p.evolve_accurate(rho)
+
+
+def test_invalid_evolution_inputs():
+    p = AMHMProduction(d=5)
+    rho = p.state_to_density(p.fermison(0))
+    with pytest.raises(ValueError):
+        p.evolve_fast(np.zeros((5, 5)))
+    with pytest.raises(ValueError):
+        p.evolve_batch([np.zeros(5)])
+    with pytest.raises(ValueError):
+        p.evolve_multi_gamma([-1], rho)
+    with pytest.raises(ValueError):
+        p.evolve_fast(rho, n_steps=-1)
+    with pytest.raises(ValueError):
+        p.evolve_accurate(rho, t_end=-1)
+    assert p.evolve_multi_gamma([], rho).shape == (0, 5, 5)
+
+
+def test_fibonacci_boundaries_and_exact_large_values():
+    p = AMHMProduction(d=100)
+    assert p.fibonacci_series(94)[-1] == 12200160415121876738
+    assert np.all(np.isfinite(p.fibonacci_ratio(100)))
+    assert len(p.fibonacci_ratio(2)) == 0
+    with pytest.raises(ValueError):
+        p.fibonacci_series(101)
+
+
+def test_reject_legacy_pickle_and_invalid_configuration(tmp_path):
+    import pickle
+
+    path = tmp_path / "legacy.pkl"
+    path.write_bytes(pickle.dumps({"config": {"d": 8}}, protocol=0))
+    with pytest.raises(ValueError):
+        AMHMProduction.load(path)
+    path.write_text('{"config":{"d":8}}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        AMHMProduction.load(path)
+
+
+def test_entropy_batch_matches_scalar_for_pure_states():
+    p = AMHMProduction(d=5)
+    rhos = p.state_batch_to_density(p.fermison_batch([0, 1]))
+    assert np.allclose(p.entropy_batch(rhos), [p.entropy(rho) for rho in rhos], atol=1e-15)
 

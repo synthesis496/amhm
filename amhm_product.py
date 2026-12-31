@@ -1,7 +1,9 @@
+import json
+import numbers
+
 import numpy as np
 from scipy import sparse
 from scipy.integrate import solve_ivp
-import pickle
 
 class AMHMProduction:
     __slots__ = ('_d', '_gamma', '_hbar', '_tau_0', '_C', '_beta', '_a',
@@ -9,6 +11,16 @@ class AMHMProduction:
                  '_M', '_L', '_LdL', '_H', '_Heff', '_P', '_config')
 
     def __init__(self, d=64, gamma=0.1, hbar=1.0, tau_0=1.0, C=0.0, beta=1.0, a=-0.1):
+        if isinstance(d, bool) or not isinstance(d, numbers.Integral) or d < 5:
+            raise ValueError("d must be an integer of at least 5")
+        for name, value in {'gamma': gamma, 'hbar': hbar, 'tau_0': tau_0,
+                            'C': C, 'beta': beta, 'a': a}.items():
+            if isinstance(value, bool) or not isinstance(value, numbers.Real) or not np.isfinite(value):
+                raise ValueError(f"{name} must be a finite real number")
+        if gamma < 0 or hbar <= 0 or tau_0 <= 0:
+            raise ValueError("gamma must be nonnegative and hbar and tau_0 must be positive")
+        d = int(d)
+        gamma, hbar, tau_0, C, beta, a = map(float, (gamma, hbar, tau_0, C, beta, a))
         self._config = {'d': d, 'gamma': gamma, 'hbar': hbar, 'tau_0': tau_0,
                         'C': C, 'beta': beta, 'a': a}
         self._d = d
@@ -22,21 +34,33 @@ class AMHMProduction:
         self._phi = (1.0 + self._sqrt5) * 0.5
         self._psi = (1.0 - self._sqrt5) * 0.5
         self._fib = self._gen_fib()
-        self._fib_clock = self._fib * self._tau_0
+        with np.errstate(over='ignore'):
+            self._fib_clock = self._fib * self._tau_0
+        if not np.all(np.isfinite(self._fib_clock)):
+            raise ValueError("d and tau_0 produce an overflowing Fibonacci clock")
         self._I = sparse.identity(d, format='csr', dtype=complex)
         self._M = self._build_mirror()
         self._L = self._build_lheal(gamma)
         self._LdL = (self._L.conj().T @ self._L).tocsr()
         self._H = self._build_htotal()
-        self._Heff = (self._H - 1j * self._hbar * self._LdL).tocsr()
+        self._Heff = (self._H - 0.5j * self._hbar * self._LdL).tocsr()
         self._P = self._build_parity()
 
     def _gen_fib(self):
-        n = np.arange(self._d)
-        return np.round((self._phi ** n - self._psi ** n) / self._sqrt5).real
+        values = []
+        a, b = 0, 1
+        for _ in range(self._d):
+            values.append(a)
+            a, b = b, a + b
+        try:
+            return np.asarray(values, dtype=float)
+        except OverflowError as exc:
+            raise ValueError("d is too large for the floating-point Fibonacci clock") from exc
 
     def _build_mirror(self):
-        return sparse.csr_matrix(np.fliplr(np.eye(self._d)))
+        return sparse.csr_matrix((np.ones(self._d),
+                                  (np.arange(self._d), np.arange(self._d - 1, -1, -1))),
+                                 shape=(self._d, self._d))
 
     def _build_lheal(self, gamma):
         rows = np.array([0, 1, 0])
@@ -94,51 +118,90 @@ class AMHMProduction:
         rho = rho_flat.reshape(self._d, self._d)
         comm = self._H @ rho - rho @ self._H
         diss = self._L @ rho @ self._L.conj().T - 0.5 * (self._LdL @ rho + rho @ self._LdL)
-        drho = (-1j / self._hbar) * comm + self._gamma * diss
+        drho = (-1j / self._hbar) * comm + diss
         return drho.flatten()
 
+    def _density(self, rho):
+        rho = np.asarray(rho, dtype=complex)
+        if rho.shape != (self._d, self._d) or not np.all(np.isfinite(rho)):
+            raise ValueError(f"rho must be a finite ({self._d}, {self._d}) matrix")
+        if (not np.allclose(rho, rho.conj().T, atol=1e-10, rtol=0)
+                or not np.isclose(np.trace(rho), 1.0, atol=1e-10, rtol=0)
+                or np.linalg.eigvalsh(rho).min() < -1e-10):
+            raise ValueError("rho must be Hermitian, positive semidefinite, and have trace 1")
+        return rho
+
+    @staticmethod
+    def _steps(n_steps, dt):
+        if isinstance(n_steps, bool) or not isinstance(n_steps, numbers.Integral) or n_steps < 0:
+            raise ValueError("n_steps must be a nonnegative integer")
+        if isinstance(dt, bool) or not isinstance(dt, numbers.Real) or not np.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be a finite positive number")
+
     def evolve_accurate(self, rho0, t_end=1.0, n_points=100, rtol=1e-8, atol=1e-10):
-        y0 = np.asarray(rho0).flatten().astype(complex)
+        rho0 = self._density(rho0)
+        if isinstance(n_points, bool) or not isinstance(n_points, numbers.Integral) or n_points < 1:
+            raise ValueError("n_points must be a positive integer")
+        for name, value, allow_zero in [('t_end', t_end, True), ('rtol', rtol, False), ('atol', atol, False)]:
+            if (isinstance(value, bool) or not isinstance(value, numbers.Real)
+                    or not np.isfinite(value) or value < 0 or (not allow_zero and value == 0)):
+                raise ValueError(f"{name} must be finite and {'nonnegative' if allow_zero else 'positive'}")
+        if t_end == 0 or n_points == 1:
+            return np.repeat(rho0[None, :, :], n_points, axis=0)
+        y0 = rho0.flatten()
         t_eval = np.linspace(0.0, t_end, n_points)
         sol = solve_ivp(self._lindblad_rhs, (0.0, t_end), y0,
                         t_eval=t_eval, method='RK45', rtol=rtol, atol=atol)
+        if not sol.success or not np.all(np.isfinite(sol.y)):
+            raise RuntimeError(f"evolution failed: {sol.message}")
         return sol.y.T.reshape(-1, self._d, self._d)
 
     def evolve_fast(self, rho0, n_steps=1000, dt=0.001):
-        rho = np.asarray(rho0, dtype=complex).copy()
+        self._steps(n_steps, dt)
+        rho = self._density(rho0).copy()
         H = self._H
         L = self._L
         LdL = self._LdL
-        g = self._gamma
         inv_h = -1j / self._hbar
         for _ in range(n_steps):
             comm = H @ rho - rho @ H
             diss = L @ rho @ L.conj().T - 0.5 * (LdL @ rho + rho @ LdL)
-            rho = rho + dt * (inv_h * comm + g * diss)
-            rho = rho / np.trace(rho).real
+            rho = rho + dt * (inv_h * comm + diss)
+            if not np.all(np.isfinite(rho)):
+                raise FloatingPointError("evolution produced non-finite values; reduce dt or n_steps")
         return rho
 
     def evolve_batch(self, states, n_steps=1000, dt=0.001):
+        self._steps(n_steps, dt)
         S = np.asarray(states, dtype=complex)
+        if (S.ndim != 2 or S.shape[1] != self._d or not np.all(np.isfinite(S))
+                or not np.allclose(np.sum(np.abs(S) ** 2, axis=1), 1.0, atol=1e-10, rtol=0)):
+            raise ValueError(f"states must be normalized finite vectors with shape (n, {self._d})")
         rhos = np.einsum('bi,bj->bij', S, S.conj())
         H = self._H.toarray()
         L = self._L.toarray()
         LdL = self._LdL.toarray()
         Lc = L.conj().T
         inv_h = -1j / self._hbar
-        g = self._gamma
         for _ in range(n_steps):
-            comm = np.einsum('ij,bjk->bik', H, rhos) - np.einsum('bij,jk->bik', rhos, H)
-            LrL = np.einsum('ij,bjk,kl->bil', L, rhos, Lc)
-            anti = np.einsum('ij,bjk->bik', LdL, rhos) + np.einsum('bij,jk->bik', rhos, LdL)
-            rhos = rhos + dt * (inv_h * comm + g * (LrL - 0.5 * anti))
-            trace = np.einsum('bii->b', rhos).real
-            rhos = rhos / trace[:, None, None]
+            comm = H @ rhos - rhos @ H
+            LrL = L @ rhos @ Lc
+            anti = LdL @ rhos + rhos @ LdL
+            rhos = rhos + dt * (inv_h * comm + LrL - 0.5 * anti)
+            if not np.all(np.isfinite(rhos)):
+                raise FloatingPointError("evolution produced non-finite values; reduce dt or n_steps")
         return rhos
 
     def evolve_multi_gamma(self, gammas, rho0, n_steps=1000, dt=0.001):
+        self._steps(n_steps, dt)
+        rho0 = self._density(rho0)
+        gammas = np.asarray(gammas)
+        if (gammas.ndim != 1 or np.iscomplexobj(gammas)
+                or not np.issubdtype(gammas.dtype, np.number)
+                or not np.all(np.isfinite(gammas)) or np.any(gammas < 0)):
+            raise ValueError("gammas must be a one-dimensional array of finite nonnegative numbers")
         results = []
-        for g in np.asarray(gammas):
+        for g in gammas:
             L = self._build_lheal(g)
             LdL = (L.conj().T @ L).tocsr()
             H = self._H
@@ -146,10 +209,11 @@ class AMHMProduction:
             for _ in range(n_steps):
                 comm = H @ rho - rho @ H
                 diss = L @ rho @ L.conj().T - 0.5 * (LdL @ rho + rho @ LdL)
-                rho = rho + dt * ((-1j / self._hbar) * comm + g * diss)
-                rho = rho / np.trace(rho).real
+                rho = rho + dt * ((-1j / self._hbar) * comm + diss)
+                if not np.all(np.isfinite(rho)):
+                    raise FloatingPointError("evolution produced non-finite values; reduce dt or n_steps")
             results.append(rho)
-        return np.array(results)
+        return np.asarray(results, dtype=complex).reshape(-1, self._d, self._d)
 
     def purity(self, rho):
         return np.real(np.trace(rho @ rho))
@@ -167,8 +231,10 @@ class AMHMProduction:
 
     def entropy_batch(self, rhos):
         eig = np.linalg.eigvalsh(rhos)
-        eig = np.clip(eig, 1e-12, None)
-        return -np.sum(eig * np.log(eig), axis=-1)
+        positive = eig > 1e-12
+        terms = np.zeros_like(eig)
+        terms[positive] = eig[positive] * np.log(eig[positive])
+        return -np.sum(terms, axis=-1)
 
     def fermion_number(self, rho):
         return np.real(np.trace(rho @ self._P))
@@ -198,7 +264,7 @@ class AMHMProduction:
         return np.max(np.real(np.linalg.eigvals(self._Heff.toarray())))
 
     def trace_preservation_error(self, rho):
-        return np.abs(np.trace(rho).real - 1.0)
+        return np.abs(np.trace(rho) - 1.0)
 
     def hermiticity_error(self, rho):
         return np.linalg.norm(rho - rho.conj().T)
@@ -226,24 +292,41 @@ class AMHMProduction:
         }
 
     def fibonacci_series(self, n_terms):
-        return self._fib[:n_terms].astype(int)
+        self._check_fibonacci_terms(n_terms)
+        values = []
+        a, b = 0, 1
+        for _ in range(n_terms):
+            values.append(a)
+            a, b = b, a + b
+        dtype = object if values and values[-1] > np.iinfo(np.int64).max else np.int64
+        return np.asarray(values, dtype=dtype)
+
+    def _check_fibonacci_terms(self, n_terms):
+        if (isinstance(n_terms, bool) or not isinstance(n_terms, numbers.Integral)
+                or not 0 <= n_terms <= self._d):
+            raise ValueError("n_terms must be an integer between 0 and d")
 
     def fibonacci_ratio(self, n_terms):
+        self._check_fibonacci_terms(n_terms)
         f = self._fib[:n_terms]
-        return f[1:] / f[:-1]
+        return f[2:] / f[1:-1]
 
     def golden_ratio_convergence(self, n_terms):
         return np.abs(self.fibonacci_ratio(n_terms) - self._phi)
 
     def save(self, path):
-        with open(path, 'wb') as f:
-            pickle.dump({'config': self._config}, f)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'config': self._config}, f, allow_nan=False, indent=2)
         return path
 
     @classmethod
     def load(cls, path):
-        with open(path, 'rb') as f:
-            state = pickle.load(f)
+        with open(path, 'r', encoding='utf-8') as f:
+            state = json.load(f)
+        if (not isinstance(state, dict) or set(state) != {'config'}
+                or not isinstance(state['config'], dict)
+                or set(state['config']) != {'d', 'gamma', 'hbar', 'tau_0', 'C', 'beta', 'a'}):
+            raise ValueError("invalid AMHM configuration file")
         return cls(**state['config'])
 
     def clone(self, **overrides):
@@ -254,7 +337,9 @@ class AMHMProduction:
     def reconfigure(self, **overrides):
         cfg = dict(self._config)
         cfg.update(overrides)
-        self.__init__(**cfg)
+        replacement = type(self)(**cfg)
+        for name in self.__slots__:
+            setattr(self, name, getattr(replacement, name))
         return self
 
     def state_to_density(self, state):
